@@ -431,6 +431,31 @@ steps:
         env:
           DOCKER_BUILDKIT: "1"
 
+  - group: "Test release images on AWS EFA"
+    steps:
+      # NIXL PD across two p5en nodes, on the EFA image that ships as
+      # efa-nightly. The p5en agents run the commands on the prefill node
+      # inside VLLM_IMAGE, and set DECODE_NODE and PD_REMOTE_SETUP so the
+      # decode servers start in the same image on the second node.
+      # FI_PROVIDER=efa stops libfabric from falling back to TCP or shm.
+      - label: ":aws: (2x p5en) NixlConnector PD accuracy over EFA"
+        key: efa-nixl-pd-accuracy-2-nodes
+        depends_on:
+          - build-release-image-x86-efa
+        if: build.env("NIGHTLY") == "1"
+        soft_fail: true
+        timeout_in_minutes: 60
+        agents:
+          queue: p5en
+        env:
+          VLLM_IMAGE: "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-x86_64-efa"
+          NIXL_BACKENDS: "LIBFABRIC"
+          FI_PROVIDER: "efa"
+          PREFILLER_TP_SIZE: "8"
+          DECODER_TP_SIZE: "8"
+        commands:
+          - bash tests/v1/kv_connector/nixl_integration/run_accuracy_test.sh
+
   - group: "Publish release images"
     key: "publish-release-images"
     steps:
