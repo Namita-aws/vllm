@@ -424,9 +424,17 @@ run_tests_for_model() {
     done
   fi
 
+  # With a pinned backend, also check that the eval's KV moved over it.
+  DECODE_URLS=""
+  if [[ -n "$NIXL_BACKENDS" ]]; then
+    for PORT in "${DECODE_PORTS[@]}"; do
+      DECODE_URLS="${DECODE_URLS:+${DECODE_URLS},}http://$(pd_host decode):${PORT}"
+    done
+  fi
+
   # Run lm eval for this model
   echo "Running tests for $model_name"
-  TEST_MODEL=$model_name SLEEP_WAKE_URLS=$SLEEP_WAKE_URLS \
+  TEST_MODEL=$model_name SLEEP_WAKE_URLS=$SLEEP_WAKE_URLS DECODE_URLS=$DECODE_URLS \
     python3 -m pytest -s -x "${GIT_ROOT}"/tests/v1/kv_connector/nixl_integration/test_accuracy.py
 
   # Clean up before running next model
