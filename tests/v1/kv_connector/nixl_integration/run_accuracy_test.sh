@@ -75,6 +75,10 @@ if [[ -n "$NIXL_BACKENDS" ]]; then
   KV_CONFIG_EXTRA=",\"kv_connector_extra_config\":{\"backends\":${BACKENDS_JSON}}"
 fi
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+# shellcheck source=pd_nodes.sh
+source "${SCRIPT_DIR}/pd_nodes.sh"
+
 # Build the kv-transfer-config for P and D
 if [[ "$KV_BUFFER_DEVICE" == "cuda" ]]; then
   KV_CONFIG_P='{"kv_connector":"'"$KV_CONNECTOR"'","kv_role":"kv_producer"'${KV_CONFIG_HETERO_LAYOUT}${KV_CONFIG_EXTRA}'}'
@@ -123,17 +127,18 @@ INTERNAL_PORT_STRIDE=${INTERNAL_PORT_STRIDE:-100}
 # Resolve the repository root from the script location instead of `.git`.
 # The ROCm CI image copies `/vllm-workspace` without the Git metadata, so
 # `git rev-parse --show-toplevel` is not reliable at runtime.
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 GIT_ROOT="${GIT_ROOT:-$(cd -- "${SCRIPT_DIR}/../../../.." && pwd -P)}"
 
-# Trap the SIGINT signal (triggered by Ctrl+C)
-trap 'kill $(jobs -pr) 2>/dev/null || true' SIGINT SIGTERM EXIT
+# Trap the SIGINT signal (triggered by Ctrl+C). A failed run exits through
+# here, so stop the remote servers too; killing ssh does not stop them.
+trap 'pd_stop_remote_servers; kill $(jobs -pr) 2>/dev/null || true' SIGINT SIGTERM EXIT
 
 # Waits for vLLM to start.
 wait_for_server() {
   local port=$1
+  local host=${2:-localhost}
   timeout 1200 bash -c "
-    until curl -s localhost:${port}/v1/completions > /dev/null; do
+    until curl -s ${host}:${port}/v1/completions > /dev/null; do
       sleep 1
     done" && return 0 || return 1
 }
@@ -193,6 +198,7 @@ wait_for_gpu_memory_release() {
 cleanup_instances() {
   echo "Cleaning up any running vLLM instances..."
   pkill -f "toy_proxy_server.py" || true
+  pd_stop_remote_servers
   pkill -TERM -f "vllm serve" || true
   if ! wait_for_vllm_exit "$SHUTDOWN_TIMEOUT_S"; then
     echo "WARNING: vLLM processes still running ${SHUTDOWN_TIMEOUT_S}s after SIGTERM, killing them:"
@@ -284,11 +290,10 @@ run_tests_for_model() {
     fi
 
     
-    FULL_CMD="$BASE_CMD"
-    eval "$FULL_CMD &"
+    pd_start_server prefill "$BASE_CMD"
 
     # Store host and port for proxy configuration
-    PREFILL_HOSTS+=("localhost")
+    PREFILL_HOSTS+=("$(pd_host prefill)")
     PREFILL_PORTS+=("$PORT")
   done
 
@@ -299,7 +304,7 @@ run_tests_for_model() {
   if (( GPUS_NEEDED > $(get_num_gpus) )); then
     for PORT in "${PREFILL_PORTS[@]}"; do
       echo "Waiting for prefill instance on port $PORT before starting decoders on shared GPUs..."
-      wait_for_server "$PORT"
+      wait_for_server "$PORT" "$(pd_host prefill)"
     done
   fi
 
@@ -373,24 +378,22 @@ run_tests_for_model() {
     --tensor-parallel-size 1 --enable-expert-parallel"
   fi
 
-    FULL_CMD="$BASE_CMD"
-
-    eval "$FULL_CMD &"
+    pd_start_server decode "$BASE_CMD"
 
     # Store host and port for proxy configuration
-    DECODE_HOSTS+=("localhost")
+    DECODE_HOSTS+=("$(pd_host decode)")
     DECODE_PORTS+=("$PORT")
   done
 
   # Wait for all instances to start
   for PORT in "${PREFILL_PORTS[@]}"; do
     echo "Waiting for prefill instance on port $PORT to start..."
-    wait_for_server "$PORT"
+    wait_for_server "$PORT" "$(pd_host prefill)"
   done
 
   for PORT in "${DECODE_PORTS[@]}"; do
     echo "Waiting for decode instance on port $PORT to start..."
-    wait_for_server "$PORT"
+    wait_for_server "$PORT" "$(pd_host decode)"
   done
 
   # Build the command for the proxy server with all the hosts and ports
@@ -413,8 +416,11 @@ run_tests_for_model() {
 
   SLEEP_WAKE_URLS=""
   if [[ "$SLEEP_WAKE" == "1" ]]; then
-    for PORT in "${PREFILL_PORTS[@]}" "${DECODE_PORTS[@]}"; do
-      SLEEP_WAKE_URLS="${SLEEP_WAKE_URLS:+${SLEEP_WAKE_URLS},}http://localhost:${PORT}"
+    for PORT in "${PREFILL_PORTS[@]}"; do
+      SLEEP_WAKE_URLS="${SLEEP_WAKE_URLS:+${SLEEP_WAKE_URLS},}http://$(pd_host prefill):${PORT}"
+    done
+    for PORT in "${DECODE_PORTS[@]}"; do
+      SLEEP_WAKE_URLS="${SLEEP_WAKE_URLS:+${SLEEP_WAKE_URLS},}http://$(pd_host decode):${PORT}"
     done
   fi
 
