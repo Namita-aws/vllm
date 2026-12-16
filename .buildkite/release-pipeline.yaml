@@ -613,6 +613,41 @@ steps:
         VLLM_COMMIT: "$BUILDKITE_COMMIT"
         VLLM_IMAGE_ROCM: "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-rocm101"
 
+  # Two-node NIXL P/D accuracy over AWS EFA, on AWS-hosted p5en agents, once
+  # from the regular CUDA 13.0 image and once from its -efa variant. Both are
+  # built with INSTALL_KV_CONNECTORS=true, so both carry NIXL, libfabric and
+  # aws-ofi-nccl. The runner runs the command on a Slurm head node with
+  # VLLM_IMAGE, PREFILL_NODE, DECODE_NODE, SRUN_ARGS and PD_SETUP set; the
+  # servers run in the image. The p5en agent admits only VLLM_IMAGE in env, and
+  # no artifact_paths or plugins.
+  - label: ":aws: (2x p5en) NixlConnector PD accuracy over EFA - CUDA 13.0"
+    key: test-nixl-pd-accuracy-efa-2-nodes-p5en
+    if: build.env("NIGHTLY") == "1"
+    depends_on:
+      - build-release-image-x86
+    soft_fail: true
+    timeout_in_minutes: 180
+    agents:
+      queue: p5en
+    env:
+      VLLM_IMAGE: "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-x86_64"
+    commands:
+      - "bash tests/v1/kv_connector/nixl_integration/run_two_node_accuracy_test.sh"
+
+  - label: ":aws: (2x p5en) NixlConnector PD accuracy over EFA - CUDA 13.0 EFA image"
+    key: test-nixl-pd-accuracy-efa-2-nodes-p5en-efa-image
+    if: build.env("NIGHTLY") == "1"
+    depends_on:
+      - build-release-image-x86-efa
+    soft_fail: true
+    timeout_in_minutes: 180
+    agents:
+      queue: p5en
+    env:
+      VLLM_IMAGE: "public.ecr.aws/q9t5s3a7/vllm-release-repo:$BUILDKITE_COMMIT-x86_64-efa"
+    commands:
+      - "bash tests/v1/kv_connector/nixl_integration/run_two_node_accuracy_test.sh"
+
   # =============================================================================
   # ROCm Release Pipelines (x86_64 only)
   # =============================================================================
