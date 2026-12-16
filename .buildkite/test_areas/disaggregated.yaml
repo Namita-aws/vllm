@@ -542,3 +542,19 @@ steps:
         VLLM_WORKER_MULTIPROC_METHOD: "spawn"
       commands:
       - pytest -v -s tests/v1/kv_connector/nixl_integration/test_pd_scripts.py::test_accuracy
+
+- label: ":aws: (2x p5en) [Nightly] NixlConnector PD accuracy over EFA"
+  key: nixlconnector-efa-pd-accuracy-2-nodes-p5en
+  optional: true
+  soft_fail: true
+  automatic_shard: false
+  # The p5en runner provides the two nodes as PREFILL_NODE and DECODE_NODE. It does not
+  # use a Docker plugin, and its steps may not set env or artifact_paths.
+  device: p5en
+  no_plugin: true
+  timeout_in_minutes: 60
+  source_file_dependencies:
+  - vllm/distributed/kv_transfer/kv_connector/v1/nixl/
+  - tests/v1/kv_connector/nixl_integration/
+  commands:
+  - bash tests/v1/kv_connector/nixl_integration/run_two_node_accuracy_test.sh
