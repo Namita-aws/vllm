@@ -1,74 +1,138 @@
 #!/bin/bash
-# NIXL prefill/decode accuracy test with the two servers on two different nodes,
-# moving KV over EFA (NIXL's LIBFABRIC backend).
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
-# Run it on a host that can ssh to both nodes and has python3 with venv. The nodes
-# need docker (with sudo if the user is not in the docker group) and their EFA
-# devices; the servers run in IMAGE. Settings, all from the environment:
-#   PREFILL_NODE, DECODE_NODE  the two nodes (required)
-#   IMAGE     vLLM image, pulled on both nodes (default vllm/vllm-openai:efa-nightly)
-#   MODEL, TP model and tensor-parallel size of each server (default Qwen/Qwen3-0.6B, 8)
-#   HF_CACHE  the servers' model cache on the nodes (default ~/.cache/huggingface)
-#   PD_VENV   virtualenv of the proxy and the eval client (default ~/.cache/vllm-pd-venv)
-#   SSH_OPTS  options for ssh (default -o BatchMode=yes)
+# NIXL prefill/decode accuracy test across two nodes, moving KV over EFA
+# (NIXL's LIBFABRIC backend). The same command runs on both nodes, each in its
+# own container of the vLLM image, and the node's rank picks its part (as in
+# .buildkite/amd-disagg/vllm_disagg.sh):
+#
+#   rank 0  prefill server, then the toy proxy and test_accuracy.py against
+#           both servers. Its exit code is the test result.
+#   rank 1  decode server, until it is stopped.
+#
+# Whatever starts the nodes starts rank 1 first, takes rank 0's exit code and
+# then stops rank 1. The script needs nothing but the image, the two nodes'
+# GPUs and EFA devices, and a network between the nodes: it does not ssh, pull,
+# download or write outside /tmp, so it runs in a read-only container, as any
+# user, with no internet.
+#
+# Settings, all from the environment:
+#   NODE_RANK  0 or 1 (required)
+#   IPADDRS    "<prefill ip>,<decode ip>": the nodes' addresses on the network
+#              between them, the same on both nodes (required)
+#   MODEL, TP  model and tensor-parallel size of each server
+#              (default Qwen/Qwen3-0.6B, 8)
+# Offline, the model and the openai/gsm8k dataset must be in HF_HOME already.
+#
+# Example, one shell per node, rank 1 first:
+#   IPADDRS=10.0.0.1,10.0.0.2 NODE_RANK=1 bash run_two_node_accuracy_test.sh
+#   IPADDRS=10.0.0.1,10.0.0.2 NODE_RANK=0 bash run_two_node_accuracy_test.sh
 set -euo pipefail
 
-: "${PREFILL_NODE:?set PREFILL_NODE}" "${DECODE_NODE:?set DECODE_NODE}"
-export MODEL=${MODEL:-Qwen/Qwen3-0.6B} TP=${TP:-8}
-IMAGE=${IMAGE:-vllm/vllm-openai:efa-nightly}
-HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}
-VENV=${PD_VENV:-$HOME/.cache/vllm-pd-venv}
-SSH_OPTS=${SSH_OPTS:--o BatchMode=yes}
+: "${NODE_RANK:?set NODE_RANK to 0 (prefill) or 1 (decode)}"
+IFS=',' read -r PREFILL_IP DECODE_IP EXTRA <<< "${IPADDRS:?set IPADDRS}"
+if [[ -z "${DECODE_IP}" || -n "${EXTRA}" ]]; then
+  echo "IPADDRS must be '<prefill ip>,<decode ip>', got '${IPADDRS}'" >&2
+  exit 2
+fi
+export MODEL=${MODEL:-Qwen/Qwen3-0.6B}
+TP=${TP:-8}
+PREFILL_PORT=8100
+DECODE_PORT=8200
+PROXY_PORT=8192
+SERVER_UP_SECONDS=900
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+LOG_DIR=$(mktemp -d /tmp/nixl-two-node.XXXXXX)
 
-ip_of() { getent ahostsv4 "$1" | awk 'NR == 1 { print $1 }'; }
-PREFILL_IP=$(ip_of "$PREFILL_NODE")
-DECODE_IP=$(ip_of "$DECODE_NODE")
-# shellcheck disable=SC2086
-on() { local node=$1; shift; ssh -n $SSH_OPTS "$node" "$(printf '%q ' "$@")"; }
+# HF_HOME may be read-only; datasets writes its Arrow cache next to it.
+export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-/tmp/hf-datasets}
+# The EFA installer puts libfabric and hwloc here, in images that have them.
+if [[ -d /opt/amazon/efa/lib ]]; then
+  export LD_LIBRARY_PATH="/opt/amazon/efa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+# NIXL's LIBFABRIC plugin links libfabric.so.1 and libhwloc.so.15. Without them
+# the server dies later with a less obvious error, so stop here.
+python3 - << 'EOF'
+import ctypes, sys
+for lib in ("libfabric.so.1", "libhwloc.so.15"):
+    try:
+        ctypes.CDLL(lib)
+    except OSError as err:
+        sys.exit(f"{lib} not found ({err}): run in an image with the EFA userspace "
+                 "(INSTALL_KV_CONNECTORS=true) or mount it at /opt/amazon/efa")
+EOF
 
-cleanup() {
-  jobs -pr | xargs -r kill 2>/dev/null || true
-  for node in "$PREFILL_NODE" "$DECODE_NODE"; do
-    on "$node" bash -c 'docker rm -f pd-server || sudo docker rm -f pd-server' >/dev/null 2>&1 || true
+# serve <ip> <port> <kv_role>: one vLLM server, with NIXL pinned to LIBFABRIC
+# on the EFA provider, so it cannot quietly move KV over another transport.
+# exec, so stopping the server stops vLLM and not only this subshell.
+serve() {
+  local kv='{"kv_connector":"NixlConnector","kv_role":"'"$3"'","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
+  FI_PROVIDER=efa NIXL_LOG_LEVEL=INFO VLLM_NIXL_SIDE_CHANNEL_HOST="$1" \
+    VLLM_KV_CACHE_LAYOUT=HND \
+    exec vllm serve "$MODEL" --host "$1" --port "$2" --tensor-parallel-size "$TP" \
+    --block-size 128 --gpu-memory-utilization 0.2 --enforce-eager \
+    --kv-transfer-config "$kv"
+}
+
+# wait_for <url> <seconds>: fail early if this node's server has exited.
+wait_for() {
+  local end=$((SECONDS + $2))
+  until curl -sf "$1" > /dev/null; do
+    if ! kill -0 "$SERVER_PID" 2> /dev/null; then
+      echo "This node's server exited before $1 was up" >&2
+      return 1
+    fi
+    if ((SECONDS >= end)); then
+      echo "Timed out after $2 s waiting for $1" >&2
+      return 1
+    fi
+    sleep 5
   done
 }
-trap cleanup EXIT
 
-# serve <node> <ip> <port> <kv_role>: one vLLM server in a container, with the EFA
-# devices mapped and NIXL pinned to LIBFABRIC.
-serve() {
-  local kv='{"kv_connector":"NixlConnector","kv_role":"'"$4"'","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
-  # The script is single-quoted to expand on the node, with ip, port and config
-  # as $0, $1 and $2.
-  # shellcheck disable=SC2016
-  on "$1" env IMAGE="$IMAGE" MODEL="$MODEL" TP="$TP" HF_CACHE="$HF_CACHE" bash -c '
-    devs=(); for d in /dev/infiniband/*; do [[ -c $d ]] && devs+=(--device "$d"); done
-    docker info > /dev/null 2>&1 || docker() { sudo docker "$@"; }
-    docker rm -f pd-server >/dev/null 2>&1 || true
-    docker pull -q "$IMAGE" > /dev/null
-    docker run --rm --name pd-server --network host --gpus all --ipc=host \
-      --ulimit memlock=-1 "${devs[@]}" -v "$HF_CACHE:/root/.cache/huggingface" \
-      -e FI_PROVIDER=efa -e VLLM_NIXL_SIDE_CHANNEL_HOST="$0" -e VLLM_KV_CACHE_LAYOUT=HND \
-      --entrypoint vllm "$IMAGE" serve "$MODEL" --host "$0" --port "$1" \
-      --tensor-parallel-size "$TP" --block-size 128 --gpu-memory-utilization 0.2 \
-      --enforce-eager --kv-transfer-config "$2"' "$2" "$3" "$kv"
-}
-serve "$PREFILL_NODE" "$PREFILL_IP" 8100 kv_producer &
-serve "$DECODE_NODE" "$DECODE_IP" 8200 kv_consumer &
+case "$NODE_RANK" in
+1)
+  # Runs until its container is stopped; its log is the container's output.
+  serve "$DECODE_IP" "$DECODE_PORT" kv_consumer
+  ;;
+0)
+  serve "$PREFILL_IP" "$PREFILL_PORT" kv_producer > "$LOG_DIR/prefill.log" 2>&1 &
+  SERVER_PID=$!
+  PROXY_PID=
+  cleanup() {
+    local pid
+    for pid in $PROXY_PID $SERVER_PID; do kill -TERM "$pid" 2> /dev/null || true; done
+    wait 2> /dev/null || true
+    echo "--- prefill server log (last 200 lines) ---"
+    tail -n 200 "$LOG_DIR/prefill.log" || true
+  }
+  trap cleanup EXIT
+  wait_for "http://${PREFILL_IP}:${PREFILL_PORT}/health" "$SERVER_UP_SECONDS"
+  wait_for "http://${DECODE_IP}:${DECODE_PORT}/health" "$SERVER_UP_SECONDS"
 
-for url in "http://${PREFILL_IP}:8100" "http://${DECODE_IP}:8200"; do
-  timeout 1800 bash -c "until curl -sf $url/health > /dev/null; do sleep 5; done"
-done
+  # One LIBFABRIC backend per TP worker, and no UCX.
+  libfabric=$(grep -c "Backend LIBFABRIC was instantiated" "$LOG_DIR/prefill.log" || true)
+  ucx=$(grep -c "Backend UCX was instantiated" "$LOG_DIR/prefill.log" || true)
+  if [[ "$libfabric" != "$TP" || "$ucx" != 0 ]]; then
+    echo "Expected $TP LIBFABRIC and 0 UCX backends, got $libfabric and $ucx" >&2
+    exit 1
+  fi
 
-if [[ ! -x "$VENV/bin/python" ]]; then
-  python3 -m venv "$VENV"
-  "$VENV/bin/pip" -q install "lm-eval[api]" transformers pytest openai requests \
-    prometheus_client httpx fastapi uvicorn
-fi
-"$VENV/bin/python" "$TEST_DIR/toy_proxy_server.py" --port 8192 \
-  --prefiller-hosts "$PREFILL_IP" --prefiller-ports 8100 \
-  --decoder-hosts "$DECODE_IP" --decoder-ports 8200 &
-sleep 5
-TEST_MODEL=$MODEL DECODE_URLS="http://${DECODE_IP}:8200" \
-  "$VENV/bin/python" -m pytest -s -x "$TEST_DIR/test_accuracy.py"
+  python3 "$TEST_DIR/toy_proxy_server.py" --port "$PROXY_PORT" \
+    --prefiller-hosts "$PREFILL_IP" --prefiller-ports "$PREFILL_PORT" \
+    --decoder-hosts "$DECODE_IP" --decoder-ports "$DECODE_PORT" \
+    > "$LOG_DIR/proxy.log" 2>&1 &
+  PROXY_PID=$!
+  wait_for "http://localhost:${PROXY_PORT}/healthcheck" 120
+
+  # DECODE_URLS makes the test also check that the decoder pulled KV over NIXL
+  # with no failed transfers. no:cacheprovider: the checkout may be read-only.
+  TEST_MODEL=$MODEL DECODE_URLS="http://${DECODE_IP}:${DECODE_PORT}" \
+    python3 -m pytest -v -s -x -p no:cacheprovider "$TEST_DIR/test_accuracy.py"
+  ;;
+*)
+  echo "NODE_RANK must be 0 or 1, got '${NODE_RANK}'" >&2
+  exit 2
+  ;;
+esac
