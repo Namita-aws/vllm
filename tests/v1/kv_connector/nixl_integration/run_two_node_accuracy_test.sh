@@ -43,6 +43,10 @@ DECODE_PORT=8200
 PROXY_PORT=8192
 SERVER_UP_SECONDS=900
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+# CI starts this script in tests/, and Python puts the working directory first on
+# sys.path, so tests/kernels/ would shadow the installed kernels package that
+# transformers imports and vLLM's model inspection fails. Run from here instead.
+cd "$TEST_DIR"
 LOG_DIR=$(mktemp -d /tmp/nixl-two-node.XXXXXX)
 
 # HF_HOME may be read-only; datasets writes its Arrow cache next to it.
