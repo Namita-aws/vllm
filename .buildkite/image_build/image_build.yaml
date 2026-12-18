@@ -74,6 +74,26 @@ steps:
         - exit_status: -10  # Agent was lost
           limit: 2
 
+  # DeepEP for AWS EFA comes from the amazon-contributing fork, so the p5en
+  # EFA jobs run in this variant of the test image rather than the test image.
+  - label: ":docker: Build EFA image"
+    key: image-build-efa
+    depends_on:
+      - image-build
+    optional: true
+    soft_fail: true
+    source_file_dependencies:
+      - ".buildkite/image_build/image_build_efa.sh"
+      - "docker/Dockerfile.efa"
+    commands:
+    - .buildkite/image_build/image_build_efa.sh $REGISTRY $IMAGE_TAG
+    retry:
+      automatic:
+        - exit_status: -1  # Agent was lost
+          limit: 2
+        - exit_status: -10  # Agent was lost
+          limit: 2
+
   - label: ":docker: Build CPU image"
     key: image-build-cpu
     depends_on: []
