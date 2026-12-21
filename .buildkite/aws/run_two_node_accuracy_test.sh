@@ -89,6 +89,44 @@ for lib in ("libfabric.so.1", "libhwloc.so.15"):
                  "(INSTALL_KV_CONNECTORS=true) or mount it at /opt/amazon/efa")
 EOF
 
+# Lines starting with [verify] are evidence for a reader of the log: what ran,
+# where, and what moved over EFA. They never change the result.
+
+# report_env: what this node runs, so a reader can match it to a commit.
+report_env() {
+  echo "[verify] rank $NODE_RANK on $(hostname), IPADDRS=$IPADDRS, model $MODEL, TP pairs ${PAIRS[*]}"
+  python3 - << 'EOF' || true
+import importlib.metadata as md
+for name in ("vllm", "nixl", "nixl-cu12", "nixl-cu13", "torch", "lm_eval"):
+    try:
+        print(f"[verify] package {name} {md.version(name)}")
+    except md.PackageNotFoundError:
+        pass
+EOF
+  (cd "$SCRIPT_DIR/../.." && sha256sum .buildkite/aws/run_two_node_accuracy_test.sh \
+    tests/v1/kv_connector/nixl_integration/test_accuracy.py \
+    tests/v1/kv_connector/nixl_integration/toy_proxy_server.py) | sed 's/^/[verify] sha256 /' || true
+  nvidia-smi --query-gpu=name --format=csv,noheader 2> /dev/null | sort | uniq -c |
+    sed 's/^ */[verify] GPUs: /' || true
+  echo "[verify] EFA devices visible: $(find /sys/class/infiniband -mindepth 1 -maxdepth 1 2> /dev/null | wc -l)"
+}
+
+# efa_counters: this node's EFA byte counters, summed over its devices.
+efa_counters() {
+  local file
+  for file in /sys/class/infiniband/*/ports/*/hw_counters/*_bytes; do
+    [[ -r "$file" ]] || continue
+    echo "$(basename "$file") $(< "$file")"
+  done | awk '{sum[$1] += $2} END {for (name in sum) print name, sum[name]}' | sort
+}
+
+# efa_delta <before> <after>: the counters that grew, and by how much.
+efa_delta() {
+  awk 'NR == FNR {before[$1] = $2; next}
+       $2 > before[$1] {printf "[verify]   %s +%d\n", $1, $2 - before[$1]; grew = 1}
+       END {if (!grew) print "[verify]   (no EFA byte counter grew, or none readable)"}' "$1" "$2"
+}
+
 # serve <ip> <port> <kv_role> <tp>: one vLLM server, with NIXL pinned to LIBFABRIC
 # on the EFA provider, so it cannot quietly move KV over another transport.
 # exec, so stopping the server stops vLLM and not only this subshell.
@@ -160,14 +198,50 @@ run_pair() {
 
   # DECODE_URLS makes the test also check that the decoder pulled KV over NIXL
   # with no failed transfers. no:cacheprovider: the checkout may be read-only.
+  efa_counters > "$LOG_DIR/efa-before"
+  local rc=0
   TEST_MODEL=$MODEL DECODE_URLS="http://${DECODE_IP}:${DECODE_PORT}" \
-    python3 -m pytest -v -s -x -p no:cacheprovider "$TEST_DIR/test_accuracy.py"
+    python3 -m pytest -v -s -x -p no:cacheprovider "$TEST_DIR/test_accuracy.py" 2>&1 |
+    tee "$LOG_DIR/pytest.log" || rc=$?
+  efa_counters > "$LOG_DIR/efa-after"
+
+  local accuracy metrics kv_count kv_bytes kv_failed
+  accuracy=$(sed -n 's/.*Measured accuracy value: \([0-9.]*\).*/\1/p' "$LOG_DIR/pytest.log" | tail -n 1)
+  metrics=$(curl -sf "http://${DECODE_IP}:${DECODE_PORT}/metrics" | grep '^vllm:nixl_' | grep -v '_bucket' || true)
+  kv_count=$(awk '$1 ~ /^vllm:nixl_bytes_transferred_count/ {s += $NF} END {printf "%d", s}' <<< "$metrics")
+  kv_bytes=$(awk '$1 ~ /^vllm:nixl_bytes_transferred_sum/ {s += $NF} END {printf "%d", s}' <<< "$metrics")
+  kv_failed=$(awk '$1 ~ /^vllm:nixl_num_failed_transfers/ {s += $NF} END {printf "%d", s}' <<< "$metrics")
+  echo "[verify] --- pair report: prefill TP $prefill_tp (this node), decode at $DECODE_IP ---"
+  echo "[verify] prefill NIXL backends: LIBFABRIC $libfabric, UCX $ucx"
+  echo "[verify] gsm8k exact_match,strict-match: ${accuracy:-not reported} (Qwen/Qwen3-0.6B needs >= 0.36)"
+  echo "[verify] decode server NIXL metrics after the test:"
+  while IFS= read -r line; do echo "[verify]   $line"; done <<< "${metrics:-(none)}"
+  echo "[verify] prefill-node EFA byte counters during the test:"
+  efa_delta "$LOG_DIR/efa-before" "$LOG_DIR/efa-after"
+  echo "gsm8k ${accuracy:-?} | KV over NIXL: $kv_count transfers, $kv_bytes bytes, $kv_failed failed" > "$detail_file"
+  return "$rc"
 }
 
 if [[ "${1:-}" == run-pair ]]; then
+  detail_file=$3
   run_pair "$2"
   exit
 fi
+
+report_env
+
+# stop_decode: rank 1's end of a pair: stop the decode server, then report
+# its NIXL backends and this node's EFA byte counters while it ran.
+stop_decode() {
+  stop "$DECODE_PID"
+  DECODE_PID=
+  efa_counters > "$LOG_DIR/efa-after"
+  echo "[verify] --- decode pair $((current + 1)) report: decode TP ${PAIRS[current]#*:} (this node) ---"
+  echo "[verify] decode NIXL backends: LIBFABRIC $(grep -c "Backend LIBFABRIC was instantiated" "$LOG_DIR/decode.log" || true)," \
+    "UCX $(grep -c "Backend UCX was instantiated" "$LOG_DIR/decode.log" || true)"
+  echo "[verify] decode-node EFA byte counters while it ran:"
+  efa_delta "$LOG_DIR/efa-before" "$LOG_DIR/efa-after"
+}
 
 case "$NODE_RANK" in
 1)
@@ -180,8 +254,7 @@ case "$NODE_RANK" in
     phase=$(curl -sf "$STATUS_URL" || true)
     if [[ -n "$phase" && "$phase" != "$current" ]]; then
       if [[ -n "$DECODE_PID" ]]; then
-        stop "$DECODE_PID"
-        DECODE_PID=
+        stop_decode
       fi
       current=$phase
       case "$phase" in
@@ -189,7 +262,9 @@ case "$NODE_RANK" in
       idle) ;;
       *)
         echo "=== decode server, TP ${PAIRS[phase]#*:} (pair $((phase + 1))/${#PAIRS[@]}) ==="
-        serve "$DECODE_IP" "$DECODE_PORT" kv_consumer "${PAIRS[phase]#*:}" &
+        efa_counters > "$LOG_DIR/efa-before"
+        serve "$DECODE_IP" "$DECODE_PORT" kv_consumer "${PAIRS[phase]#*:}" \
+          > >(tee "$LOG_DIR/decode.log") 2>&1 &
         DECODE_PID=$!
         ;;
       esac
@@ -218,10 +293,11 @@ case "$NODE_RANK" in
     label="prefill TP $prefill_tp, decode TP $decode_tp"
     echo "=== pair $((i + 1))/${#PAIRS[@]}: $label ==="
     set_phase "$i"
-    if bash "$SELF" run-pair "$prefill_tp"; then
-      results+=("PASSED  $label")
+    detail="$LOG_DIR/pair-$i"
+    if bash "$SELF" run-pair "$prefill_tp" "$detail"; then
+      results+=("PASSED  $label | $(cat "$detail" 2> /dev/null || true)")
     else
-      results+=("FAILED  $label")
+      results+=("FAILED  $label | $(cat "$detail" 2> /dev/null || true)")
       failed=1
     fi
     set_phase idle
