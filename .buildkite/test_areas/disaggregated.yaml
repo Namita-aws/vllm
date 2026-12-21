@@ -555,7 +555,7 @@ steps:
   no_plugin: true
   num_nodes: 2
   num_devices: 8
-  timeout_in_minutes: 45
+  timeout_in_minutes: 90
   working_dir: "/vllm-workspace"
   source_file_dependencies:
   - vllm/distributed/kv_transfer/kv_connector/v1/nixl/

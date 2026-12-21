@@ -3,13 +3,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 #
 # NIXL prefill/decode accuracy test across two nodes, moving KV over EFA
-# (NIXL's LIBFABRIC backend). The same command runs on both nodes, each in its
-# own container of the vLLM image, and the node's rank picks its part (as in
-# .buildkite/amd-disagg/vllm_disagg.sh):
+# (NIXL's LIBFABRIC backend), once per prefill:decode TP pair. The same command
+# runs on both nodes, each in its own container of the vLLM image, and the
+# node's rank picks its part (as in .buildkite/amd-disagg/vllm_disagg.sh):
 #
-#   rank 0  prefill server, then the toy proxy and test_accuracy.py against
-#           both servers. Its exit code is the test result.
-#   rank 1  decode server, until it is stopped.
+#   rank 0  for each pair: the prefill server, then the toy proxy and
+#           test_accuracy.py against both servers. It runs every pair, prints
+#           a summary, and exits non-zero if any pair failed.
+#   rank 1  for each pair: the decode server, started and stopped as rank 0
+#           moves through the pairs.
+#
+# Rank 0 leads: it serves the index of the pair it is on, or "idle" between
+# pairs, as http://<prefill ip>:STATUS_PORT/phase, and rank 1 follows it.
+# Before a pair starts, rank 0 waits for the previous decode server to stop,
+# so no pair is tested against another pair's decoder.
 #
 # Whatever starts the nodes starts rank 1 first, takes rank 0's exit code and
 # then stops rank 1. The script needs nothing but the image, the two nodes'
@@ -21,8 +28,7 @@
 #   NODE_RANK  0 or 1 (required)
 #   IPADDRS    "<prefill ip>,<decode ip>": the nodes' addresses on the network
 #              between them, the same on both nodes (required)
-#   MODEL, TP  model and tensor-parallel size of each server
-#              (default Qwen/Qwen3-0.6B, 8)
+#   MODEL      model to serve (default Qwen/Qwen3-0.6B)
 # Offline, the model and the openai/gsm8k dataset must be in HF_HOME already.
 #
 # Example, one shell per node, rank 1 first:
@@ -37,12 +43,17 @@ if [[ -z "${DECODE_IP}" || -n "${EXTRA}" ]]; then
   exit 2
 fi
 export MODEL=${MODEL:-Qwen/Qwen3-0.6B}
-TP=${TP:-8}
+# prefill_tp:decode_tp pairs, tested in this order; 4:8 is heterogeneous TP.
+PAIRS=(1:1 8:8 4:8)
 PREFILL_PORT=8100
 DECODE_PORT=8200
 PROXY_PORT=8192
+STATUS_PORT=8300
 SERVER_UP_SECONDS=900
+SERVER_DOWN_SECONDS=300
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+SELF="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
+STATUS_URL="http://${PREFILL_IP}:${STATUS_PORT}/phase"
 # The proxy and the accuracy test are the single-node NIXL tests' own.
 TEST_DIR="$(cd "$SCRIPT_DIR/../../tests/v1/kv_connector/nixl_integration" && pwd -P)"
 # Python puts the working directory first on sys.path: started in tests/,
@@ -53,6 +64,8 @@ LOG_DIR=$(mktemp -d /tmp/nixl-two-node.XXXXXX)
 
 # HF_HOME may be read-only; datasets writes its Arrow cache next to it.
 export HF_DATASETS_CACHE=${HF_DATASETS_CACHE:-/tmp/hf-datasets}
+# HOME may be read-only too; vLLM writes its torch.compile cache here.
+export VLLM_CACHE_ROOT=${VLLM_CACHE_ROOT:-/tmp/vllm-cache}
 # The EFA installer puts libfabric and hwloc here, in images that have them.
 if [[ -d /opt/amazon/efa/lib ]]; then
   export LD_LIBRARY_PATH="/opt/amazon/efa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -69,15 +82,14 @@ for lib in ("libfabric.so.1", "libhwloc.so.15"):
                  "(INSTALL_KV_CONNECTORS=true) or mount it at /opt/amazon/efa")
 EOF
 
-# serve <ip> <port> <kv_role>: one vLLM server, with NIXL pinned to LIBFABRIC
+# serve <ip> <port> <kv_role> <tp>: one vLLM server, with NIXL pinned to LIBFABRIC
 # on the EFA provider, so it cannot quietly move KV over another transport.
 # exec, so stopping the server stops vLLM and not only this subshell.
 serve() {
   local kv='{"kv_connector":"NixlConnector","kv_role":"'"$3"'","kv_connector_extra_config":{"backends":["LIBFABRIC"]}}'
   FI_PROVIDER=efa NIXL_LOG_LEVEL=INFO VLLM_NIXL_SIDE_CHANNEL_HOST="$1" \
     VLLM_KV_CACHE_LAYOUT=HND \
-    exec vllm serve "$MODEL" --host "$1" --port "$2" --tensor-parallel-size "$TP" \
-    --block-size 128 --gpu-memory-utilization 0.2 --enforce-eager \
+    exec vllm serve "$MODEL" --host "$1" --port "$2" --tensor-parallel-size "$4" \
     --kv-transfer-config "$kv"
 }
 
@@ -97,19 +109,26 @@ wait_for() {
   done
 }
 
-case "$NODE_RANK" in
-1)
-  # Runs until its container is stopped; its log is the container's output.
-  serve "$DECODE_IP" "$DECODE_PORT" kv_consumer
-  ;;
-0)
-  serve "$PREFILL_IP" "$PREFILL_PORT" kv_producer > "$LOG_DIR/prefill.log" 2>&1 &
+# stop <pid>: stop a server and wait until it has exited and freed its GPUs.
+stop() {
+  kill -TERM "$1" 2> /dev/null || return 0
+  local end=$((SECONDS + 60))
+  while kill -0 "$1" 2> /dev/null && ((SECONDS < end)); do sleep 1; done
+  kill -KILL "$1" 2> /dev/null || true
+  wait "$1" 2> /dev/null || true
+}
+
+# run_pair <prefill tp>: rank 0's part of one pair, in its own process so that
+# set -e and the EXIT trap apply to the pair alone.
+run_pair() {
+  local prefill_tp=$1
+  serve "$PREFILL_IP" "$PREFILL_PORT" kv_producer "$prefill_tp" > "$LOG_DIR/prefill.log" 2>&1 &
   SERVER_PID=$!
   PROXY_PID=
+  # shellcheck disable=SC2329 # run by the EXIT trap
   cleanup() {
     local pid
-    for pid in $PROXY_PID $SERVER_PID; do kill -TERM "$pid" 2> /dev/null || true; done
-    wait 2> /dev/null || true
+    for pid in $PROXY_PID $SERVER_PID; do stop "$pid"; done
     echo "--- prefill server log (last 200 lines) ---"
     tail -n 200 "$LOG_DIR/prefill.log" || true
   }
@@ -117,11 +136,11 @@ case "$NODE_RANK" in
   wait_for "http://${PREFILL_IP}:${PREFILL_PORT}/health" "$SERVER_UP_SECONDS"
   wait_for "http://${DECODE_IP}:${DECODE_PORT}/health" "$SERVER_UP_SECONDS"
 
-  # One LIBFABRIC backend per TP worker, and no UCX.
+  # One LIBFABRIC backend per prefill TP worker, and no UCX.
   libfabric=$(grep -c "Backend LIBFABRIC was instantiated" "$LOG_DIR/prefill.log" || true)
   ucx=$(grep -c "Backend UCX was instantiated" "$LOG_DIR/prefill.log" || true)
-  if [[ "$libfabric" != "$TP" || "$ucx" != 0 ]]; then
-    echo "Expected $TP LIBFABRIC and 0 UCX backends, got $libfabric and $ucx" >&2
+  if [[ "$libfabric" != "$prefill_tp" || "$ucx" != 0 ]]; then
+    echo "Expected $prefill_tp LIBFABRIC and 0 UCX backends, got $libfabric and $ucx" >&2
     exit 1
   fi
 
@@ -136,6 +155,86 @@ case "$NODE_RANK" in
   # with no failed transfers. no:cacheprovider: the checkout may be read-only.
   TEST_MODEL=$MODEL DECODE_URLS="http://${DECODE_IP}:${DECODE_PORT}" \
     python3 -m pytest -v -s -x -p no:cacheprovider "$TEST_DIR/test_accuracy.py"
+}
+
+if [[ "${1:-}" == run-pair ]]; then
+  run_pair "$2"
+  exit
+fi
+
+case "$NODE_RANK" in
+1)
+  # Follow rank 0's phase: a pair index starts that pair's decode server, any
+  # other change stops it. An unreachable status keeps the current state; when
+  # rank 0 ends, whatever started the nodes stops this container.
+  current=idle
+  DECODE_PID=
+  while true; do
+    phase=$(curl -sf "$STATUS_URL" || true)
+    if [[ -n "$phase" && "$phase" != "$current" ]]; then
+      if [[ -n "$DECODE_PID" ]]; then
+        stop "$DECODE_PID"
+        DECODE_PID=
+      fi
+      current=$phase
+      case "$phase" in
+      "done") exit 0 ;;
+      idle) ;;
+      *)
+        echo "=== decode server, TP ${PAIRS[phase]#*:} (pair $((phase + 1))/${#PAIRS[@]}) ==="
+        serve "$DECODE_IP" "$DECODE_PORT" kv_consumer "${PAIRS[phase]#*:}" &
+        DECODE_PID=$!
+        ;;
+      esac
+    fi
+    sleep 2
+  done
+  ;;
+0)
+  STATUS_DIR=$(mktemp -d /tmp/nixl-two-node-status.XXXXXX)
+  set_phase() {
+    echo "$1" > "$STATUS_DIR/.phase" && mv "$STATUS_DIR/.phase" "$STATUS_DIR/phase"
+  }
+  set_phase idle
+  # Bound to the inter-node address, serving only the phase file.
+  python3 -m http.server "$STATUS_PORT" --bind "$PREFILL_IP" \
+    --directory "$STATUS_DIR" > "$LOG_DIR/status.log" 2>&1 &
+  STATUS_PID=$!
+  trap 'stop "$STATUS_PID"' EXIT
+  until curl -sf "$STATUS_URL" > /dev/null; do sleep 1; done
+
+  results=()
+  failed=0
+  for i in "${!PAIRS[@]}"; do
+    prefill_tp=${PAIRS[i]%:*}
+    decode_tp=${PAIRS[i]#*:}
+    label="prefill TP $prefill_tp, decode TP $decode_tp"
+    echo "=== pair $((i + 1))/${#PAIRS[@]}: $label ==="
+    set_phase "$i"
+    if bash "$SELF" run-pair "$prefill_tp"; then
+      results+=("PASSED  $label")
+    else
+      results+=("FAILED  $label")
+      failed=1
+    fi
+    set_phase idle
+    # The next pair must not reach this pair's decoder.
+    end=$((SECONDS + SERVER_DOWN_SECONDS))
+    while curl -sf "http://${DECODE_IP}:${DECODE_PORT}/health" > /dev/null; do
+      if ((SECONDS >= end)); then
+        echo "The decode server was still up ${SERVER_DOWN_SECONDS} s after $label" >&2
+        exit 1
+      fi
+      sleep 2
+    done
+  done
+  set_phase "done"
+  # Give rank 1 time to read "done" before the status server stops.
+  sleep 5
+
+  echo "=== summary ==="
+  printf '%s\n' "${results[@]}"
+  exit "$failed"
   ;;
 *)
   echo "NODE_RANK must be 0 or 1, got '${NODE_RANK}'" >&2
