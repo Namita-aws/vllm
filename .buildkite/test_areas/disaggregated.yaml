@@ -548,9 +548,9 @@ steps:
   optional: true
   soft_fail: true
   automatic_shard: false
-  # Run by the AWS p5en runner, not the Docker plugin: it starts these commands
-  # in this image on both nodes with NODE_RANK and IPADDRS set, rank 1 first,
-  # and reports rank 0's exit code. Its steps may not set env or artifact_paths.
+  # Run by the AWS p5en agent on a Slurm login node, not the Docker plugin: the
+  # script submits a two-node job and reports its exit code, as the
+  # .buildkite/amd-disagg steps do. The agent sets VLLM_IMAGE.
   device: p5en
   no_plugin: true
   num_nodes: 2
